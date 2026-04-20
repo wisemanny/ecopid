@@ -34,7 +34,12 @@ cargo build --release
 ### Run
 Enable Eco Mode for a process:
 ```powershell
-./target/release/ecopid.exe <PID>
+./target/release/ecopid.exe -p <PID>
+```
+
+Enable Eco Mode for processes matching a regex:
+```powershell
+./target/release/ecopid.exe -n "chrome.*"
 ```
 
 Query if Eco Mode is enabled:

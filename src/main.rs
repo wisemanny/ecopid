@@ -1,4 +1,5 @@
 use std::env;
+use regex::Regex;
 use windows::Win32::System::Threading::{
     OpenProcess, SetProcessInformation, GetProcessInformation, ProcessPowerThrottling,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -13,6 +14,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::core::w;
 
@@ -43,7 +47,6 @@ fn open_process_with_fallback(pid: u32, query_mode: bool) -> Result<HANDLE, Box<
         }
 
         // 1. Try with PROCESS_SET_INFORMATION (Required for SetPriorityClass)
-        // Note: Removing PROCESS_SET_QUOTA as it's often not needed and more restrictive.
         if let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             return Ok(h);
         }
@@ -53,7 +56,7 @@ fn open_process_with_fallback(pid: u32, query_mode: bool) -> Result<HANDLE, Box<
             return Ok(h);
         }
 
-        // 3. Final attempt with just LIMITED info if even the above failed (e.g. some protected processes)
+        // 3. Final attempt with just LIMITED info if even the above failed
         if let Ok(h) = OpenProcess(PROCESS_SET_LIMITED_INFORMATION, false, pid) {
             return Ok(h);
         }
@@ -65,7 +68,6 @@ fn open_process_with_fallback(pid: u32, query_mode: bool) -> Result<HANDLE, Box<
 
 fn enable_eco_mode(handle: HANDLE) -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
-        // 1. Set Power Throttling
         let power_throttling = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
@@ -79,9 +81,8 @@ fn enable_eco_mode(handle: HANDLE) -> Result<(), Box<dyn std::error::Error>> {
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         )?;
 
-        // 2. Set Priority Class to IDLE (This might fail if we only have LIMITED_INFORMATION)
         if let Err(_) = SetPriorityClass(handle, IDLE_PRIORITY_CLASS) {
-            eprintln!("Note: Applied Power Throttling but could not lower priority class (Access Denied). Process will still show Efficiency Mode in some contexts.");
+            // Priority Class shift is helpful but not strictly required for throttling.
         }
     }
     Ok(())
@@ -89,35 +90,59 @@ fn enable_eco_mode(handle: HANDLE) -> Result<(), Box<dyn std::error::Error>> {
 
 fn is_eco_mode_enabled(handle: HANDLE) -> Result<bool, Box<dyn std::error::Error>> {
     unsafe {
-        // 1. Check Power Throttling State
         let mut power_throttling = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: 0,
             StateMask: 0,
         };
 
-        // Note: GetProcessInformation might not support ProcessPowerThrottling on all versions
-        // but it is the documented way to query it if supported.
         if let Err(_) = GetProcessInformation(
             handle,
             ProcessPowerThrottling,
             &mut power_throttling as *mut _ as *mut _,
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         ) {
-            // If we can't query throttling, fallback to priority class check
             let priority = GetPriorityClass(handle);
             return Ok(priority == IDLE_PRIORITY_CLASS.0);
         }
 
         let is_throttled = (power_throttling.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0;
-
-        // 2. Check Priority Class
         let priority = GetPriorityClass(handle);
         let is_idle_priority = priority == IDLE_PRIORITY_CLASS.0;
 
-        // "Efficiency Mode" in Task Manager usually implies both, but we report true if throttled
         Ok(is_throttled || is_idle_priority)
     }
+}
+
+fn get_pids_by_name(regex: &Regex) -> Result<Vec<(u32, String)>, Box<dyn std::error::Error>> {
+    let mut results = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let name = String::from_utf16_lossy(&entry.szExeFile);
+                let name = name.trim_matches('\0');
+                if regex.is_match(name) {
+                    results.push((entry.th32ProcessID, name.to_string()));
+                }
+                if !Process32NextW(snapshot, &mut entry).is_ok() {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot)?;
+    }
+    Ok(results)
+}
+
+fn print_usage(program_name: &str) {
+    eprintln!("Usage:");
+    eprintln!("  {} -p <PID>         Enable Eco Mode for specific process", program_name);
+    eprintln!("  {} --query <PID>    Check if Eco Mode is enabled", program_name);
+    eprintln!("  {} -n <REGEX>       Enable Eco Mode for processes matching name", program_name);
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,37 +151,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     
     if args.len() < 2 {
-        eprintln!("Usage: {} <pid> OR {} --query <pid>", args[0], args[0]);
+        print_usage(&args[0]);
         std::process::exit(1);
     }
 
-    let (query_mode, pid_str) = if args[1] == "--query" {
-        if args.len() < 3 {
-            eprintln!("Usage: {} --query <pid>", args[0]);
+    match args[1].as_str() {
+        "--query" => {
+            if args.len() < 3 {
+                print_usage(&args[0]);
+                std::process::exit(1);
+            }
+            let pid: u32 = args[2].parse().expect("Invalid PID");
+            let handle = open_process_with_fallback(pid, true)?;
+            let enabled = is_eco_mode_enabled(handle)?;
+            println!("Eco Mode (Efficiency Mode) is {} for PID: {}", if enabled { "ENABLED" } else { "DISABLED" }, pid);
+            unsafe { CloseHandle(handle)? };
+        }
+        "-p" => {
+            if args.len() < 3 {
+                print_usage(&args[0]);
+                std::process::exit(1);
+            }
+            let pid: u32 = args[2].parse().expect("Invalid PID");
+            let handle = open_process_with_fallback(pid, false)?;
+            enable_eco_mode(handle)?;
+            println!("Eco Mode (Efficiency Mode) enabled for PID: {}", pid);
+            unsafe { CloseHandle(handle)? };
+        }
+        "-n" => {
+            let re = Regex::new(&args[2])?;
+            let pids = get_pids_by_name(&re)?;
+            if pids.is_empty() {
+                println!("No processes found matching: {}", args[2]);
+                return Ok(());
+            }
+            for (pid, name) in pids {
+                match open_process_with_fallback(pid, false) {
+                    Ok(handle) => {
+                        if let Err(e) = enable_eco_mode(handle) {
+                            eprintln!("Failed to enable Eco Mode for {} (PID: {}): {}", name, pid, e);
+                        } else {
+                            println!("Eco Mode enabled for {} (PID: {})", name, pid);
+                        }
+                        unsafe { CloseHandle(handle)? };
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to open {} (PID: {}): {}", name, pid, e);
+                    }
+                }
+            }
+        }
+        _ => {
+            print_usage(&args[0]);
             std::process::exit(1);
         }
-        (true, &args[2])
-    } else {
-        (false, &args[1])
-    };
-
-    let pid: u32 = pid_str.parse().expect("Invalid PID");
-
-    let handle = open_process_with_fallback(pid, query_mode)?;
-
-    if query_mode {
-        let enabled = is_eco_mode_enabled(handle)?;
-        if enabled {
-            println!("Eco Mode (Efficiency Mode) is ENABLED for PID: {}", pid);
-        } else {
-            println!("Eco Mode (Efficiency Mode) is DISABLED for PID: {}", pid);
-        }
-    } else {
-        enable_eco_mode(handle)?;
-        println!("Eco Mode (Efficiency Mode) enabled for PID: {}", pid);
     }
-
-    unsafe { CloseHandle(handle)? };
 
     Ok(())
 }
